@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 클라이언트 VM에서 서버와의 NFS(2049) 트래픽을 캡처하면서 짧게 측정기를 돌리고,
 # pcap을 results/ 로 가져와 분석한다. 인자는 04-measure.sh 로 그대로 전달된다.
-# 기본값은 캡처가 너무 커지지 않도록 4스레드/파일 2개/3초.
+# 기본값(모든 패킷 비교 실험의 공통 조건): 총 8스레드, 파일 4개, 보유 최대 2ms, 대기 최대 1ms, 3초.
+# --label 이름 으로 실험 이름을 붙이면 results/run-*.json 에 기록되어 summarize_runs.py 가 묶어 준다.
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./config.sh
@@ -42,7 +43,10 @@ if ! multipass exec "$CLIENT_NAME" -- sudo bash -c "kill -0 \$(cat $remote_pid) 
   exit 1
 fi
 
-./04-measure.sh --threads 4 --files 2 --duration 3 "$@"
+meas_out="$(./04-measure.sh --threads 8 --files 4 --hold-ms 2 --think-ms 1 --duration 3 "$@")"
+echo "$meas_out"
+measure_json="$(sed -n 's/^기록: //p' <<<"$meas_out" | tail -n1)"
+[ -n "$measure_json" ] && [ -f "$measure_json" ] || { echo "측정 결과 JSON 을 찾지 못했습니다" >&2; exit 1; }
 
 sleep 1
 stop_capture
@@ -52,4 +56,7 @@ mkdir -p ../results
 out="../results/capture-$(date +%Y%m%d-%H%M%S).pcap"
 multipass transfer "$CLIENT_NAME:$remote_pcap" "$out"
 echo "기록: $out ($(du -h "$out" | cut -f1))"
-python3 lib/analyze_pcap.py "$out"
+label="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("params") or {}).get("label") or "")' "$measure_json")"
+record="../results/run-$(date +%Y%m%d-%H%M%S)${label:+-$label}.json"
+python3 lib/analyze_pcap.py "$out" --measure "$measure_json" --record "$record"
+echo "실행 기록: $record"
