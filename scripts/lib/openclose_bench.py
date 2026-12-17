@@ -4,6 +4,8 @@
 한 프로세스의 여러 스레드 = 같은 pod 안의 여러 요청.
 --lock striped 는 경로 해시로 고른 1,024개 락으로 같은 경로의 open()/close() 호출을
 각각 직렬화한다(읽기와 보유 구간은 락 밖).
+--slow-open-ms D 는 특정 경로(--slow-path)의 open() 중 일부(--slow-open-prob)를 락을 잡은 채로 D ms 늘린다
+(락 경합 비용만 보려는 인위적 지연이며 네트워크와 무관하다).
 --mode reuse 는 같은 파일의 핸들을 참조 수로 공유하고, 참조가 0이 된 뒤 --reuse-idle-ms 동안 쓰이지 않으면
 닫는다(앱 입장의 open/close 횟수는 그대로이고 실제 시스템 콜이 줄어든다). 이 모드는 --lock 을 쓰지 않으며,
 핸들 표의 상태 변경(실제 open/close 포함)은 경로별 뮤텍스로 직렬화된다.
@@ -66,7 +68,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
     locks = [threading.Lock() for _ in range(a.stripes)] if a.lock == "striped" else None
     # 파이썬 hash() 는 프로세스마다 다르지만 한 프로세스 안에서는 일정하다.
     lock_of = [locks[hash(p) % a.stripes] for p in paths] if locks else [None] * len(paths)
-    events = [[] for _ in range(nthreads)]  # (tid, path_idx, kind, t_call_ns, syscall_ns, wait_ns)
+    events = [[] for _ in range(nthreads)]  # (tid, path_idx, kind, t_call_ns, syscall_ns, wait_ns, slow)
     errors = [0] * nthreads
     table = [Entry() for _ in paths] if a.mode == "reuse" else None
     idle_ns = int(a.reuse_idle_ms * 1e6)
@@ -95,7 +97,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                 finally:
                     t2 = time.perf_counter_ns()
                     e.mu.release()
-                ev.append((tid, i, "open", t1, t2 - t1, t1 - t0))
+                ev.append((tid, i, "open", t1, t2 - t1, t1 - t0, False))
                 os.pread(fd, 512, 0)
                 if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
                 # --- 반환(실제 close 는 놀고 있을 때 reaper 가 한다) ---
@@ -107,7 +109,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                     e.last = t1
                 t2 = time.perf_counter_ns()
                 e.mu.release()
-                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0))
+                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0, False))
             except OSError:
                 errors[k] += 1
             if a.think_ms: time.sleep(rng.uniform(0, a.think_ms) / 1000)
@@ -133,6 +135,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
         while time.perf_counter_ns() < stop_ns:
             i = rng.randrange(len(paths))
             p, lk = paths[i], lock_of[i]
+            slow = a.slow_open_ms > 0 and i == a.slow_path and rng.random() < a.slow_open_prob
             try:
                 # --- OPEN ---
                 t0 = time.perf_counter_ns()
@@ -140,10 +143,11 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                 t1 = time.perf_counter_ns()
                 try:
                     fd = os.open(p, os.O_RDWR)
+                    if slow: time.sleep(a.slow_open_ms / 1000)  # 락을 잡은 채로 인위적 지연
                 finally:
                     t2 = time.perf_counter_ns()
                     if lk: lk.release()
-                ev.append((tid, i, "open", t1, t2 - t1, t1 - t0))
+                ev.append((tid, i, "open", t1, t2 - t1, t1 - t0, slow))
                 os.pread(fd, 512, 0)
                 if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
                 # --- CLOSE ---
@@ -155,7 +159,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                 finally:
                     t2 = time.perf_counter_ns()
                     if lk: lk.release()
-                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0))
+                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0, False))
             except OSError:
                 errors[k] += 1
             if a.think_ms: time.sleep(rng.uniform(0, a.think_ms) / 1000)
@@ -191,6 +195,9 @@ def main():
     ap.add_argument("--think-ms", type=float, default=1.0, help="close 뒤 최대 대기(무작위 0~N ms)")
     ap.add_argument("--lock", choices=["none", "striped"], default="none")
     ap.add_argument("--stripes", type=int, default=1024)
+    ap.add_argument("--slow-open-ms", type=float, default=0.0, help="느린 open 의 추가 지연(락을 잡은 채로 sleep)")
+    ap.add_argument("--slow-open-prob", type=float, default=0.02, help="--slow-path 의 open 중 느려지는 비율")
+    ap.add_argument("--slow-path", type=int, default=0, help="느린 open 이 생기는 파일 번호")
     ap.add_argument("--mode", choices=["plain", "reuse"], default="plain",
                     help="plain: 매번 open/close, reuse: 핸들을 참조 수로 공유(--lock 무시)")
     ap.add_argument("--reuse-idle-ms", type=float, default=1000.0, help="reuse 모드에서 이 시간 동안 놀면 실제로 닫는다")
@@ -242,13 +249,13 @@ def main():
 
     # --- 위험 쌍: 같은 경로, 다른 스레드의 OPEN/CLOSE 시작 시각이 ±5ms 이내 ---
     closes_by_path = {}
-    for tid, i, kind, t, s, w in flat:
+    for tid, i, kind, t, s, w, sl in flat:
         if kind == "close":
             closes_by_path.setdefault(i, []).append((t, tid))
     for v in closes_by_path.values():
         v.sort()
     risky_open_sys, risky_pairs = [], 0
-    for tid, i, kind, t, s, w in flat:
+    for tid, i, kind, t, s, w, sl in flat:
         if kind != "open":
             continue
         cl = closes_by_path.get(i, [])
@@ -259,8 +266,11 @@ def main():
             risky_pairs += n
             risky_open_sys.append(s)
 
-    opens = [(s, w) for _, _, k, _, s, w in flat if k == "open"]
-    closes = [(s, w) for _, _, k, _, s, w in flat if k == "close"]
+    opens = [(s, w) for _, _, k, _, s, w, _ in flat if k == "open"]
+    closes = [(s, w) for _, _, k, _, s, w, _ in flat if k == "close"]
+    # 느린 open 이 있을 때: 느린 경로가 아닌 다른 경로의 open 이 락 때문에 얼마나 기다렸는가
+    other_open = [s + w for _, i, k, _, s, w, _ in flat if k == "open" and i != a.slow_path]
+    slow_opens = sum(1 for e in flat if e[2] == "open" and e[6])
     all_open_sys = [s for s, _ in opens]
     result = {
         "params": vars(a),
@@ -274,6 +284,8 @@ def main():
         "open_total_incl_lock_wait": summarize([s + w for s, w in opens]),
         "close_syscall": summarize([s for s, _ in closes]),
         "close_total_incl_lock_wait": summarize([s + w for s, w in closes]),
+        "slow_opens": slow_opens,
+        "open_otherpath_incl_lock_wait": summarize(other_open),
         "open_over_1s": sum(1 for v in all_open_sys if v > 1e9),
         "open_over_9s": sum(1 for v in all_open_sys if v > 9e9),
         "risky_pairs_5ms": risky_pairs,
@@ -288,6 +300,9 @@ def main():
     print(f"ops: open={len(opens)} close={len(closes)} errors={n_err}  실제 syscall: {real}  wire RPC delta: {wire}")
     print(f"open  syscall   p50={o['p50_ms']}ms p99={o['p99_ms']}ms max={o['max_ms']}ms  (>1s: {result['open_over_1s']}, >9s: {result['open_over_9s']})")
     print(f"open  +lockwait p50={ot['p50_ms']}ms p99={ot['p99_ms']}ms max={ot['max_ms']}ms")
+    if a.slow_open_ms > 0:
+        oo = result["open_otherpath_incl_lock_wait"]
+        print(f"느린 open {slow_opens}번({a.slow_open_ms}ms). 다른 경로 open(락 대기 포함) p50={oo['p50_ms']}ms p99={oo['p99_ms']}ms max={oo['max_ms']}ms")
     print(f"close syscall   p50={c['p50_ms']}ms p99={c['p99_ms']}ms max={c['max_ms']}ms")
     print(f"risky pairs(±5ms): {risky_pairs}  risky-open count={r['count']} max={r['max_ms']}ms")
     wire_opens = wire.get("OPEN", 0) + wire.get("OPEN_NOATTR", 0)

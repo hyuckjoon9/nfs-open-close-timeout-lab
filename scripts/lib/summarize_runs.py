@@ -36,6 +36,10 @@ METRICS = [  # (표시 이름, JSON 경로, 형식)
 ]
 # 실험별 추가 지표(해당 값이 있는 라벨에서만 표시)
 EXTRA = [
+    ("느린 open 횟수", "measure.slow_opens", "{:.0f}"),
+    ("다른 경로 open(락대기 포함) p50 (ms)", "measure.open_otherpath_incl_lock_wait.p50_ms", "{:.3f}"),
+    ("다른 경로 open(락대기 포함) p99 (ms)", "measure.open_otherpath_incl_lock_wait.p99_ms", "{:.3f}"),
+    ("다른 경로 open(락대기 포함) 최대 (ms)", "measure.open_otherpath_incl_lock_wait.max_ms", "{:.3f}"),
     ("실제 open syscall", "measure.real_syscalls.open", "{:.0f}"),
     ("실제 close syscall", "measure.real_syscalls.close", "{:.0f}"),
     ("비느린 open 락대기 포함 p99 (ms)", "measure.open_nonslow_incl_lock_wait.p99_ms", "{:.3f}"),
@@ -62,15 +66,19 @@ def main():
     ap.add_argument("--dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "results"))
     ap.add_argument("--labels", help="쉼표로 구분한 라벨(표시 순서)")
     ap.add_argument("--since", help="이 시각(YYYYMMDD-HHMMSS) 이후의 기록만")
+    ap.add_argument("--measure-only", action="store_true", help="run-*.json 대신 measure-*.json(패킷 분석 없는 지연 측정)을 읽는다")
     ap.add_argument("--markdown", action="store_true", help="마크다운 표로 출력")
     a = ap.parse_args()
 
     groups = {}
-    for f in sorted(glob.glob(os.path.join(a.dir, "run-*.json"))):
-        ts = os.path.basename(f)[4:19]
+    pat, off = ("measure-*.json", 8) if a.measure_only else ("run-*.json", 4)
+    for f in sorted(glob.glob(os.path.join(a.dir, pat))):
+        ts = os.path.basename(f)[off:off + 15]
         if a.since and ts < a.since:
             continue
         d = json.load(open(f))
+        if a.measure_only:
+            d = {"label": (d.get("params") or {}).get("label"), "measure": d}
         groups.setdefault(d.get("label") or "(라벨 없음)", []).append(d)
     labels = [x for x in a.labels.split(",")] if a.labels else sorted(groups)
     labels = [l for l in labels if l in groups]
