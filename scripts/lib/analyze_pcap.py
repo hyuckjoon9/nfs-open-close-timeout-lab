@@ -11,14 +11,14 @@ rpc/nfs 레이어 쌍마다 한 건으로 센다. 순서는 (프레임 번호, �
   그보다 낮은 seqid 로 보낸 CLOSE, 그리고 그 CLOSE 에 대한 서버 응답
 --stateid 0x... 를 주면 해당 stateid 와 관련된 RPC 의 호출/응답 흐름을 표로 출력한다.
 """
-import argparse, collections, subprocess, sys
+import argparse, collections, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 
 OP_CLOSE, OP_OPEN = 4, 18
 STATUS = {0: "NFS4_OK", 10023: "NFS4ERR_STALE_STATEID", 10024: "NFS4ERR_OLD_STATEID",
           10025: "NFS4ERR_BAD_STATEID", 10022: "NFS4ERR_EXPIRED", 10026: "NFS4ERR_BAD_SEQID"}
-OPNAME = {53: "SEQUENCE", 22: "PUTFH", 18: "OPEN", 3: "ACCESS", 9: "GETATTR", 4: "CLOSE", 10: "COMMIT",
-          25: "READ", 38: "WRITE", 3 + 100: ""}
+OPNAME = {53: "SEQUENCE", 22: "PUTFH", 18: "OPEN", 3: "ACCESS", 9: "GETATTR", 4: "CLOSE",
+          10: "GETFH", 5: "COMMIT", 25: "READ", 38: "WRITE"}
 
 
 def to_int(s):
@@ -30,10 +30,32 @@ def to_int(s):
 
 def parse_rpcs(pcap):
     """pdml 을 스트리밍으로 읽어 RPC 단위 레코드 리스트를 만든다."""
+    # stderr 는 임시 파일로 받는다(파이프로 받으면 출력이 많을 때 tshark 가 막힐 수 있다).
+    errf = tempfile.TemporaryFile()
     p = subprocess.Popen(["tshark", "-r", pcap, "-Y", "nfs", "-T", "pdml"],
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                         stdout=subprocess.PIPE, stderr=errf)
     recs, frames, rpc_frames = [], 0, 0
-    for _, el in ET.iterparse(p.stdout, events=("end",)):
+    parse_error = None
+    try:
+        frames, rpc_frames = _parse_stream(p.stdout, recs)
+    except ET.ParseError as e:
+        parse_error = e
+    p.stdout.close()
+    rc = p.wait()
+    errf.seek(0)
+    err = errf.read().decode(errors="replace").strip()
+    errf.close()
+    if rc != 0:
+        # 파싱 예외보다 tshark 의 실제 실패 원인을 먼저 보여 준다.
+        sys.exit(f"tshark 실패(종료 코드 {rc}): {err[:300] or '(stderr 없음)'}")
+    if parse_error is not None:
+        sys.exit(f"tshark 출력(XML)을 해석하지 못했습니다: {parse_error}" + (f"\n{err[:300]}" if err else ""))
+    return recs, frames, rpc_frames
+
+
+def _parse_stream(stream, recs):
+    frames, rpc_frames = 0, 0
+    for _, el in ET.iterparse(stream, events=("end",)):
         if el.tag != "packet":
             continue
         frames += 1
@@ -76,10 +98,7 @@ def parse_rpcs(pcap):
         if idx > 1:
             rpc_frames += 1
         el.clear()
-    err = p.stderr.read().decode(errors="replace")
-    if p.wait() != 0:
-        sys.exit(f"tshark 실패: {err.strip()[:300]}")
-    return recs, frames, rpc_frames
+    return frames, rpc_frames
 
 
 def kind(r):
