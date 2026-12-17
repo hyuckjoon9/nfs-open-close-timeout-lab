@@ -66,7 +66,9 @@
   - `nfs4_open_file`, `nfs4_cached_open`, `nfs4_close`
   - `nfs4_open_stateid_update`, `nfs4_open_stateid_update_skip`, `nfs4_open_stateid_update_wait`
   - `nfs4_close_stateid_update_wait`
-- 위 이벤트가 stateid 갱신 대기 로직에 해당하는지는 이름으로 짐작한 것이고 미확인이다.
+- `nfs4_open_stateid_update_wait`는 커널 v6.8 소스(`fs/nfs/nfs4proc.c`의 `nfs_set_open_stateid_locked()`)에서 `schedule_timeout(5*HZ)` 대기 직전에 호출되는 것을 확인했다(소스를 읽어서 확인했고, 이 이벤트가 실제로 발생하는 것을 측정으로 본 적은 없다).
+- 이 대기 루프는 세션이 있는 NFSv4.1 이상에서만 돈다. NFSv4.0이면 루프를 타지 않고 빠져나간다(7절).
+- `nfs4_close`에는 `error`, `stateid_seq`, `stateid_hash` 필드가 있다. 패킷 없이 `OLD_STATEID` 발생 수를 셀 수 있을 것으로 보이나 시험하지 않았다.
 
 ## 3. 진행하며 만난 문제
 
@@ -159,11 +161,14 @@
 
 ### 한계와 미확인
 
-- 스크립트가 "낡은 CLOSE 후보"로 잡은 것은 168건(응답을 본 뒤 낮은 seqid로 보낸 CLOSE)이고, `OLD_STATEID` 응답은 557건이다. 차이 389건은 클라이언트가 OPEN 응답을 받기 전에 이미 CLOSE를 보낸 경우로 추정한다. 이 유형이 존재하는 것은 stateid `0x3086cc51`의 프레임 304~308(OPEN 호출 69μs 뒤에 seqid=2 CLOSE, 그 사이 서버가 seqid=3으로 응답, CLOSE는 `OLD_STATEID`)에서 확인했지만, 389건 전체가 그렇다는 것은 확인하지 않았다.
-- `NFS4ERR_BAD_STATEID` 12건의 원인은 모른다.
+- 스크립트가 "낡은 CLOSE 후보"로 잡은 것은 168건(응답을 본 뒤 낮은 seqid로 보낸 CLOSE)이고, `OLD_STATEID` 응답은 557건이다. 거절된 CLOSE 557건을 다시 분류해서 차이를 설명했다.
+  - 389건: 같은 stateid에서 더 높은 seqid의 OPEN 응답이 CLOSE 호출보다 **늦게** 도착했다(CLOSE가 날아가는 동안 서버 상태가 앞서 나감, 비행 중).
+  - 168건: 더 높은 seqid의 OPEN 응답을 이미 받은 뒤에 낮은 seqid로 보낸 CLOSE(후보와 같은 유형).
+  - 합이 557건으로 정확히 맞는다. 분류는 일회용 코드로 했고 레포에는 없다. 판정 기준은 응답/호출 프레임 순서(클라이언트 쪽 캡처 기준)다.
+- `NFS4ERR_BAD_STATEID` 12건은 전부 **이미 `CLOSE`(OK)로 지워진 stateid에 대해 다시 보낸 CLOSE**였다. 클라이언트가 왜 다시 보냈는지(예: `OLD_STATEID` 뒤 재시도)는 확인하지 않았다.
 - 측정기의 서버 RPC 증가분(OPEN_NOATTR 6,178 / CLOSE 2,307)과 캡처의 OPEN 6,178 / CLOSE 2,307이 일치한다.
 - 처음 분석 스크립트는 프레임 단위로 읽어서 RPC가 묶인 프레임 23개를 통째로 버렸다. 그 결과 호출이 8,487건, CLOSE가 2,305건으로 적게 나왔고(당시 문서에는 "캡처 시점 차이로 보인다"고 잘못 추정해 적었다), OPEN 응답 21건과 CLOSE 응답 19건이 매칭되지 않았다. RPC 단위로 고친 뒤 위 표의 숫자로 정정했다.
-- 서버가 낡은 CLOSE를 `OK`로 받아 주는 경우는 이 환경에서 관찰하지 못했다. 사례의 핵심 조건 2번에 해당하며 2단계(선택)의 대상이다.
+- 서버가 낡은 CLOSE를 `OK`로 받아 주는 경우는 이 환경에서 관찰하지 못했다. 사례의 핵심 조건 2번에 해당하며 2단계(선택)의 대상이다. 7절을 본다.
 - 같은 조건으로 다시 캡처한 `results/capture-20261217-170605.pcap`에서도 호출 8,413 / 응답 8,413, OPEN 6,075 / CLOSE 2,332(측정기 증가분과 일치), CLOSE 응답은 `NFS4_OK` 1,776 / `OLD_STATEID` 547 / `BAD_STATEID` 9였다. 수치는 비슷하지만 같지는 않다.
 - 캡처 파일은 `results/`에 있고 `.gitignore` 대상이라 git에 올라가지 않는다.
 
@@ -199,7 +204,7 @@
 
 - 낡은 CLOSE 후보(응답을 본 뒤 낮은 seqid로 보낸 CLOSE)는 락 없음에서 135 / 159 / 149건, 락 있음에서 0 / 0 / 0건이었다.
 - 락을 걸면 `OLD_STATEID`가 3회 모두 0이 되었다. 같은 경로에서 OPEN과 CLOSE가 겹치는 상황(사례의 트리거)을 락이 없앤다는 것이 패킷으로 확인된다.
-- `BAD_STATEID`도 함께 0이 되었다. 원인은 모르지만, 락으로 사라진다는 점에서 OPEN/CLOSE 겹침과 관련이 있어 보인다.
+- `BAD_STATEID`도 함께 0이 되었다. 락 없음에서 나온 `BAD_STATEID`는 이미 지워진 stateid에 다시 보낸 CLOSE였고(5절), 락으로 사라진다는 점에서 OPEN/CLOSE 겹침과 관련이 있어 보인다.
 - 파일: `results/capture-20261217-172142.pcap` ~ `capture-20261217-172247.pcap` (6개), 지연 측정: `results/measure-20261217-171628.json` ~ `measure-20261217-172107.json` (10개). 모두 `.gitignore` 대상이다.
 
 ### 해석과 한계
@@ -207,10 +212,56 @@
 - 서버가 Linux nfsd라서 낡은 CLOSE는 거절되고, 락이 없어도 지연이나 멈춤이 생기지 않는다. 그래서 지연 지표로는 차이가 없고, 효과는 낡은 CLOSE가 사라지는 것으로만 보인다.
 - 지연 비교(8스레드/30초)와 패킷 비교(4스레드/3초)는 조건이 다르다. 반복 횟수도 5회와 3회로 적다.
 - 락은 파이썬 `threading.Lock` 1,024개이며 한 프로세스 안에서만 작동한다. 사례의 Java `ReentrantLock` 설계와 같지만 같은 구현은 아니다.
-- 한 노드에 프로세스(파드)가 여러 개인 경우는 다루지 않았다.
+- 한 노드에 프로세스(파드)가 여러 개인 경우는 다루지 않았다. 같은 마운트에서 측정기 프로세스를 2개 동시에 실행하면 시험할 수 있어 보이나 하지 않았다.
 - 집계는 일회용 파이썬 코드로 했고 레포에는 넣지 않았다.
 
-## 7. 현재 상태와 다음 단계
+## 7. 2단계 가능성 조사 (2026-12-17)
+
+목표는 "낡은 CLOSE를 `OK`로 받아 주는 서버"로 사례의 조건 2, 3번을 재현할 수 있는지 따져 보는 것이다. 코드를 읽어서 판단한 것이며 실제로 돌려 보지는 않았다. 내려받은 소스는 읽기만 했고 실행하지 않았다.
+
+### 서버 후보: go-nfs
+
+- 저장소: `github.com/willscott/go-nfs`. README는 NFSv3만 명시하지만 About에는 "NFSv3/v4"가 적혀 있고, `nfs4_*.go` 파일들(`nfs4_onopen.go`, `nfs4_onclose.go`, `nfs4_state.go` 등)이 있다.
+- 열린 이슈 #161 "Interest in NFSv4.0, byte-range locking and concurrent request handling?"(2026-09-18)이 있다. 닫힌 PR과 이슈는 확인하지 않았다.
+- NFSv4.0이 들어온 커밋은 `45694e3`(2026-09-22)다.
+- 낡은 seqid를 거절하는 수정은 `4aab2bf`(2026-12-06, 작성자 Seunghun Shin, "nfs4: reject CLOSE/OPEN_DOWNGRADE/LOCK/LOCKU with an old stateid seqid")에서 들어갔다. 커밋 메시지는 "stateid를 `Other` 필드로만 찾아서 낡은 seqid가 받아들여졌고, CLOSE의 경우 클라이언트가 방금 받은 open을 지워 버렸다"고 설명한다.
+- 수정 직전(`4aab2bf^`)의 `close()`는 `findLocked`(Other 필드만 비교)를 쓰므로, 낡은 seqid의 CLOSE를 받아 주고 상태를 지운다. 현재 최신 코드는 수정된 상태다.
+- 이 커밋 작성자가 사례 글의 저자와 같은 사람인지는 확인하지 않았다.
+- 세션 관련 코드(`EXCHANGE_ID`, `CREATE_SESSION`, `SEQUENCE`)는 없고, `nfs4.go:235`에 minor version이 0이 아닌 요청을 따로 다루는 분기가 있다(본문은 읽지 않았다). NFSv4.0만 지원하는 것으로 보인다.
+- 빌드하려면 Go 1.25 이상이 필요하다(`go.mod`). Mac에는 Go가 없다.
+
+### 클라이언트 커널: 5초 대기 코드
+
+`nfs_set_open_stateid_locked()`의 `schedule_timeout(5*HZ)`를 `raw.githubusercontent.com`의 `torvalds/linux` 태그별 `fs/nfs/nfs4proc.c`에서 확인했다.
+
+| 커널 | deadline 없는 `schedule_timeout(5*HZ)` |
+|---|---|
+| v5.4, v6.1, v6.6, v6.8, v6.12, v6.17, v6.18 | 있음 |
+| master | 없음 (`deadline = jiffies + 5 * HZ`를 한 번만 계산) |
+
+- 수정은 v6.18 이후 master에 있다. 정확한 커밋과 릴리스 버전은 찾지 못했다.
+- 실습 VM의 커널은 6.8.0-155로, 메인라인 v6.8 기준으로는 수정이 없다. Ubuntu가 따로 백포트했는지는 확인하지 않았다.
+- v5.15와 v6.14 소스는 요청 제한(429)으로 받지 못해 확인하지 못했다.
+- v6.8 코드 1724~1726행: `/* Rely on seqids for serialisation with NFSv4.0 */`, `if (!nfs4_has_session(...)) break;`. 5초 대기 루프는 **세션이 있는 NFSv4.1 이상에서만** 돈다.
+
+### 판단
+
+| 사례의 조건 | go-nfs(4.0) + 6.8 클라이언트 |
+|---|---|
+| 1. 같은 파일 OPEN/CLOSE 겹침 | 가능 |
+| 2. 서버가 낡은 CLOSE를 OK로 받아 줌 | 가능 (`4aab2bf^`) |
+| 3. 클라이언트가 안 올 seqid를 5초씩 대기 | 불가능 (4.0은 이 루프를 타지 않음) |
+
+- go-nfs로는 조건 2까지만 볼 수 있고, 사례의 9~28초 멈춤은 재현되지 않는다. 서버가 낡은 CLOSE를 받아 주면 4.0 클라이언트가 어떻게 반응하는지는 모른다.
+- 4.1 이상 서버로 3조건을 모두 재현하려면 Linux nfsd를 고치거나 4.1을 지원하는 다른 서버(예: NFS-Ganesha)가 낡은 CLOSE를 받아 주는지 알아봐야 한다. Ganesha의 동작은 조사하지 않았다.
+
+### 출처
+
+- go-nfs 저장소를 내려받아 소스와 커밋 이력을 읽었다: https://github.com/willscott/go-nfs
+- 커널 소스: https://github.com/torvalds/linux (`fs/nfs/nfs4proc.c`)
+- 커널 수정 커밋 자체는 확인하지 못했다. SUSE 패치 사본(https://code.opensuse.org/kernel/kernel-source/blob/SLE12-SP5/f/patches.kabi/NFSv4-Fix-OPEN-CLOSE-race-FIX.patch)은 검색 결과로만 보았고 본문은 읽지 못했다.
+
+## 8. 현재 상태와 다음 단계
 
 | 단계 | 상태 |
 |---|---|
@@ -219,10 +270,12 @@
 | open/close 지연 측정 스크립트 | 완료 |
 | 경로별 락 적용 전후 비교 | 완료(지연 5회, 패킷 3회). 지연 차이는 구분 불가, `OLD_STATEID`는 490~534건에서 0건으로 감소 |
 | stateid/seqid 패킷 확인 | 완료(1회 캡처). 낡은 CLOSE가 `OLD_STATEID`로 거절됨 |
-| stale CLOSE 서버로 재현(선택) | 미착수 |
+| stale CLOSE 서버로 재현(선택) | 가능성 조사 완료(7절). 조건 2번만 가능. 미착수 |
 
 ### 미확인 사항
 
-- 클라이언트 커널 6.8.0-155에 "대기가 깨어날 때마다 5초가 리셋되는" 동작의 수정이 포함되어 있는지.
-- go-nfs가 NFSv4를 지원하는지.
+- 클라이언트 커널 6.8.0-155에 "대기가 깨어날 때마다 5초가 리셋되는" 동작의 수정이 포함되어 있는지. 메인라인 v6.8에는 없다(7절). Ubuntu의 백포트 여부는 미확인이다.
+- 5초 리셋 수정의 커밋과 처음 들어간 릴리스 버전.
+- `nfs4_open_stateid_update_wait` 이벤트가 이번 측정 중 실제로 발생했는지.
+- 거절된 CLOSE 뒤에 커널 클라이언트가 어떻게 처리하는지(재시도 여부).
 - (확인됨) 서버가 Linux nfsd일 때 낡은 CLOSE는 `OLD_STATEID`로 거절된다. 5절 참고.
