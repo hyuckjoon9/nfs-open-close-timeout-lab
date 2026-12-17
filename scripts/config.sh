@@ -25,3 +25,10 @@ vm_ip() {
             if (!c) exit 2; next }
     NR==2 { print $c }'
 }
+
+# --- NFS 설정 ---
+NFS_EXPORT_DIR="${NFS_EXPORT_DIR:-/srv/nfs/share}"   # 서버가 내보내는 디렉터리
+MOUNT_POINT="${MOUNT_POINT:-/mnt/nfs}"               # 클라이언트 마운트 지점
+NFS_VERS="${NFS_VERS:-4.2}"                          # 마운트 시 요청할 NFSv4 마이너 버전
+# 마운트 옵션: 커널의 재시도/대기 동작에 영향을 주므로 명시한다.
+MOUNT_OPTS="${MOUNT_OPTS:-vers=${NFS_VERS},proto=tcp,hard,timeo=600,retrans=2}"
