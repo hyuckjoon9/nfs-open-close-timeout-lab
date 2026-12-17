@@ -102,18 +102,20 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                     t2 = time.perf_counter_ns()
                     e.mu.release()
                 ev.append((tid, i, "open", t1, t2 - t1, t1 - t0, False))
-                os.pread(fd, 512, 0)
-                if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
-                # --- 반환(실제 close 는 놀고 있을 때 reaper 가 한다) ---
-                t0 = time.perf_counter_ns()
-                e.mu.acquire()
-                t1 = time.perf_counter_ns()
-                e.refs -= 1
-                if e.refs == 0:
-                    e.last = t1
-                t2 = time.perf_counter_ns()
-                e.mu.release()
-                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0, False))
+                try:
+                    os.pread(fd, 512, 0)
+                    if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
+                finally:
+                    # --- 반환(pread 가 실패해도 참조는 반드시 돌려준다. 실제 close 는 reaper 가 한다) ---
+                    t0 = time.perf_counter_ns()
+                    e.mu.acquire()
+                    t1 = time.perf_counter_ns()
+                    e.refs -= 1
+                    if e.refs == 0:
+                        e.last = t1
+                    t2 = time.perf_counter_ns()
+                    e.mu.release()
+                    ev.append((tid, i, "close", t1, t2 - t1, t1 - t0, False))
             except OSError:
                 errors[k] += 1
             if a.think_ms: time.sleep(rng.uniform(0, a.think_ms) / 1000)
@@ -125,7 +127,12 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                 if e.fd is not None and e.refs == 0 and now - e.last >= idle_ns and e.mu.acquire(blocking=False):
                     try:
                         if e.fd is not None and e.refs == 0 and time.perf_counter_ns() - e.last >= idle_ns:
-                            os.close(e.fd); e.fd = None; e.closes += 1
+                            fd, e.fd = e.fd, None   # 먼저 비워서 close 가 실패해도 중복 close 와 스레드 종료를 막는다
+                            e.closes += 1
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                errors[0] += 1
                     finally:
                         e.mu.release()
             time.sleep(0.0005)
@@ -197,7 +204,12 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
         done.set(); rt.join()
         for e in table:  # 남은 핸들 정리
             if e.fd is not None:
-                os.close(e.fd); e.fd = None; e.closes += 1
+                fd, e.fd = e.fd, None
+                e.closes += 1
+                try:
+                    os.close(fd)
+                except OSError:
+                    errors[0] += 1
         real = {"open": sum(e.opens for e in table), "close": sum(e.closes for e in table)}
     else:
         real = {"open": sum(1 for e in n_events if e[2] == "open"), "close": sum(1 for e in n_events if e[2] == "close")}

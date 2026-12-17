@@ -43,8 +43,6 @@ EXTRA = [
     ("다른 경로 open(락대기 포함) 최대 (ms)", "measure.open_otherpath_incl_lock_wait.max_ms", "{:.3f}"),
     ("실제 open syscall", "measure.real_syscalls.open", "{:.0f}"),
     ("실제 close syscall", "measure.real_syscalls.close", "{:.0f}"),
-    ("비느린 open 락대기 포함 p99 (ms)", "measure.open_nonslow_incl_lock_wait.p99_ms", "{:.3f}"),
-    ("비느린 open 락대기 포함 최대 (ms)", "measure.open_nonslow_incl_lock_wait.max_ms", "{:.3f}"),
     ("락 타임아웃 횟수", "measure.lock_timeouts", "{:.0f}"),
     ("요청 실패(락 타임아웃 후 포기)", "measure.failed_requests", "{:.0f}"),
 ]
