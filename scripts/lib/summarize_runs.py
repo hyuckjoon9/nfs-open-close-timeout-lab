@@ -36,6 +36,7 @@ METRICS = [  # (표시 이름, JSON 경로, 형식)
 ]
 # 실험별 추가 지표(해당 값이 있는 라벨에서만 표시)
 EXTRA = [
+    ("락 없이 연 open(대조군)", "measure.unlocked_opens", "{:.0f}"),
     ("느린 open 횟수", "measure.slow_opens", "{:.0f}"),
     ("다른 경로 open(락대기 포함) p50 (ms)", "measure.open_otherpath_incl_lock_wait.p50_ms", "{:.3f}"),
     ("다른 경로 open(락대기 포함) p99 (ms)", "measure.open_otherpath_incl_lock_wait.p99_ms", "{:.3f}"),

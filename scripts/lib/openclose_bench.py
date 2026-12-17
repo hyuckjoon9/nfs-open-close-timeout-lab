@@ -4,6 +4,9 @@
 한 프로세스의 여러 스레드 = 같은 pod 안의 여러 요청.
 --lock striped 는 경로 해시로 고른 1,024개 락으로 같은 경로의 open()/close() 호출을
 각각 직렬화한다(읽기와 보유 구간은 락 밖).
+--lock-timeout-ms T 는 OPEN 쪽 락 대기에 제한을 둔다(0 이면 끝까지 기다림). 시간이 지나면 --on-timeout 에 따라
+fail(이번 요청을 실패 처리), retry(최대 --lock-retries 번 다시 시도하다 실패 처리), unsafe(락 없이 진행 — 대조군).
+CLOSE 는 어떤 경우에도 락을 끝까지 기다린다(CLOSE 를 건너뛰면 열린 핸들이 새기 때문).
 --slow-open-ms D 는 특정 경로(--slow-path)의 open() 중 일부(--slow-open-prob)를 락을 잡은 채로 D ms 늘린다
 (락 경합 비용만 보려는 인위적 지연이며 네트워크와 무관하다).
 --mode reuse 는 같은 파일의 핸들을 참조 수로 공유하고, 참조가 0이 된 뒤 --reuse-idle-ms 동안 쓰이지 않으면
@@ -70,6 +73,7 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
     lock_of = [locks[hash(p) % a.stripes] for p in paths] if locks else [None] * len(paths)
     events = [[] for _ in range(nthreads)]  # (tid, path_idx, kind, t_call_ns, syscall_ns, wait_ns, slow)
     errors = [0] * nthreads
+    cnt = [{"lock_timeouts": 0, "failed_requests": 0, "unlocked_opens": 0} for _ in range(nthreads)]
     table = [Entry() for _ in paths] if a.mode == "reuse" else None
     idle_ns = int(a.reuse_idle_ms * 1e6)
     done = threading.Event()
@@ -139,14 +143,30 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
             try:
                 # --- OPEN ---
                 t0 = time.perf_counter_ns()
-                if lk: lk.acquire()
+                held = True
+                if lk and a.lock_timeout_ms > 0:
+                    tries = 1 + (a.lock_retries if a.on_timeout == "retry" else 0)
+                    held = False
+                    for _ in range(tries):
+                        if lk.acquire(timeout=a.lock_timeout_ms / 1000):
+                            held = True
+                            break
+                        cnt[k]["lock_timeouts"] += 1
+                    if not held:
+                        if a.on_timeout == "unsafe":
+                            cnt[k]["unlocked_opens"] += 1       # 대조군: 락 없이 진행
+                        else:
+                            cnt[k]["failed_requests"] += 1      # 이 요청은 하지 않는다
+                            continue
+                elif lk:
+                    lk.acquire()
                 t1 = time.perf_counter_ns()
                 try:
                     fd = os.open(p, os.O_RDWR)
                     if slow: time.sleep(a.slow_open_ms / 1000)  # 락을 잡은 채로 인위적 지연
                 finally:
                     t2 = time.perf_counter_ns()
-                    if lk: lk.release()
+                    if lk and held: lk.release()
                 ev.append((tid, i, "open", t1, t2 - t1, t1 - t0, slow))
                 os.pread(fd, 512, 0)
                 if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
@@ -181,7 +201,8 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
         real = {"open": sum(e.opens for e in table), "close": sum(e.closes for e in table)}
     else:
         real = {"open": sum(1 for e in n_events if e[2] == "open"), "close": sum(1 for e in n_events if e[2] == "close")}
-    return {"events": n_events, "errors": sum(errors), "real": real}
+    return {"events": n_events, "errors": sum(errors), "real": real,
+            "cnt": {k: sum(c[k] for c in cnt) for k in cnt[0]}}
 
 
 def main():
@@ -195,6 +216,9 @@ def main():
     ap.add_argument("--think-ms", type=float, default=1.0, help="close 뒤 최대 대기(무작위 0~N ms)")
     ap.add_argument("--lock", choices=["none", "striped"], default="none")
     ap.add_argument("--stripes", type=int, default=1024)
+    ap.add_argument("--lock-timeout-ms", type=float, default=0.0, help="OPEN 락 대기 제한(0=무제한). CLOSE 는 항상 무제한")
+    ap.add_argument("--on-timeout", choices=["fail", "retry", "unsafe"], default="fail")
+    ap.add_argument("--lock-retries", type=int, default=3, help="--on-timeout retry 일 때 추가 시도 횟수")
     ap.add_argument("--slow-open-ms", type=float, default=0.0, help="느린 open 의 추가 지연(락을 잡은 채로 sleep)")
     ap.add_argument("--slow-open-prob", type=float, default=0.02, help="--slow-path 의 open 중 느려지는 비율")
     ap.add_argument("--slow-path", type=int, default=0, help="느린 open 이 생기는 파일 번호")
@@ -245,6 +269,7 @@ def main():
     wire = {k: after.get(k, 0) - before.get(k, 0) for k in set(after) | set(before)}
     flat = [e for r in results for e in r["events"]]  # (tid, path, kind, t, sys, wait)
     n_err = sum(r["errors"] for r in results)
+    cn = {k: sum(r["cnt"][k] for r in results) for k in ("lock_timeouts", "failed_requests", "unlocked_opens")}
     real = {"open": sum(r["real"]["open"] for r in results), "close": sum(r["real"]["close"] for r in results)}
 
     # --- 위험 쌍: 같은 경로, 다른 스레드의 OPEN/CLOSE 시작 시각이 ±5ms 이내 ---
@@ -279,6 +304,8 @@ def main():
         "wall_s": round(wall, 2),
         "ops": {"open": len(opens), "close": len(closes), "errors": n_err},
         "real_syscalls": real,
+        "lock_timeouts": cn["lock_timeouts"], "failed_requests": cn["failed_requests"],
+        "unlocked_opens": cn["unlocked_opens"],
         "wire_rpc_delta": wire,
         "open_syscall": summarize(all_open_sys),
         "open_total_incl_lock_wait": summarize([s + w for s, w in opens]),
@@ -300,6 +327,8 @@ def main():
     print(f"ops: open={len(opens)} close={len(closes)} errors={n_err}  실제 syscall: {real}  wire RPC delta: {wire}")
     print(f"open  syscall   p50={o['p50_ms']}ms p99={o['p99_ms']}ms max={o['max_ms']}ms  (>1s: {result['open_over_1s']}, >9s: {result['open_over_9s']})")
     print(f"open  +lockwait p50={ot['p50_ms']}ms p99={ot['p99_ms']}ms max={ot['max_ms']}ms")
+    if a.lock_timeout_ms > 0:
+        print(f"락 대기 제한 {a.lock_timeout_ms}ms/{a.on_timeout}: 시간 초과 {cn['lock_timeouts']}회, 실패 처리한 요청 {cn['failed_requests']}건, 락 없이 연 open {cn['unlocked_opens']}건")
     if a.slow_open_ms > 0:
         oo = result["open_otherpath_incl_lock_wait"]
         print(f"느린 open {slow_opens}번({a.slow_open_ms}ms). 다른 경로 open(락 대기 포함) p50={oo['p50_ms']}ms p99={oo['p99_ms']}ms max={oo['max_ms']}ms")
