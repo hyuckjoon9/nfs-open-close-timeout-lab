@@ -53,15 +53,17 @@ for name in "$SERVER_NAME" "$CLIENT_NAME"; do
   esac
 done
 
+# 값은 echo 밖에서 먼저 변수에 대입한다. echo "$(cmd)" 는 cmd 실패를 삼켜서
+# set -e 가 동작하지 않는다. 수집 단계에서 실패하면 기록 파일을 쓰기 전에 중단된다.
+info="# recorded: $(date '+%Y-%m-%d %H:%M:%S')"
+for name in "$SERVER_NAME" "$CLIENT_NAME"; do
+  ip="$(vm_ip "$name")"
+  kernel="$(multipass exec "$name" -- uname -r)"
+  os="$(multipass exec "$name" -- bash -c '. /etc/os-release; echo $PRETTY_NAME')"
+  info+=$'\n'"## $name"$'\n'"ip:      $ip"$'\n'"kernel:  $kernel"$'\n'"os:      $os"
+done
+
 mkdir -p ../results
 out=../results/vm-info.txt
-{
-  echo "# recorded: $(date '+%Y-%m-%d %H:%M:%S')"
-  for name in "$SERVER_NAME" "$CLIENT_NAME"; do
-    echo "## $name"
-    echo "ip:      $(vm_ip "$name")"
-    echo "kernel:  $(multipass exec "$name" -- uname -r)"
-    echo "os:      $(multipass exec "$name" -- bash -c '. /etc/os-release; echo $PRETTY_NAME')"
-  done
-} | tee "$out"
+printf '%s\n' "$info" | tee "$out"
 echo "기록: $out"
