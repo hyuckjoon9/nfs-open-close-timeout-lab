@@ -36,6 +36,9 @@ METRICS = [  # (표시 이름, JSON 경로, 형식)
 ]
 # 실험별 추가 지표(해당 값이 있는 라벨에서만 표시)
 EXTRA = [
+    ("락 대기 비중(스레드 시간 대비)", "measure.lock_wait.frac_total", "{:.4f}"),
+    ("느린 파일 락 대기 비중", "measure.lock_wait.frac_slowpath_file", "{:.4f}"),
+    ("평균 동시 대기 스레드 수", "measure.lock_wait.avg_threads_waiting", "{:.3f}"),
     ("락 없이 연 open(대조군)", "measure.unlocked_opens", "{:.0f}"),
     ("느린 open 횟수", "measure.slow_opens", "{:.0f}"),
     ("다른 경로 open(락대기 포함) p50 (ms)", "measure.open_otherpath_incl_lock_wait.p50_ms", "{:.3f}"),

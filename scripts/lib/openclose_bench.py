@@ -308,6 +308,12 @@ def main():
     # 느린 open 이 있을 때: 느린 경로가 아닌 다른 경로의 open 이 락 때문에 얼마나 기다렸는가
     other_open = [s + w for _, i, k, _, s, w, _ in flat if k == "open" and i != a.slow_path]
     slow_opens = sum(1 for e in flat if e[2] == "open" and e[6])
+    # 스레드 시간 중 락을 기다린 비중(OPEN+CLOSE). 평균 몇 개의 스레드가 동시에 기다렸는지로도 환산한다.
+    thread_ns = a.threads * a.duration * 1e9
+    wait_all = sum(e[5] for e in flat)
+    wait_slow = sum(e[5] for e in flat if e[1] == a.slow_path)
+    lock_wait = {"frac_total": round(wait_all / thread_ns, 4), "frac_slowpath_file": round(wait_slow / thread_ns, 4),
+                 "avg_threads_waiting": round(wait_all / thread_ns * a.threads, 3)}
     all_open_sys = [s for s, _ in opens]
     result = {
         "params": vars(a),
@@ -324,6 +330,7 @@ def main():
         "close_syscall": summarize([s for s, _ in closes]),
         "close_total_incl_lock_wait": summarize([s + w for s, w in closes]),
         "slow_opens": slow_opens,
+        "lock_wait": lock_wait,
         "open_otherpath_incl_lock_wait": summarize(other_open),
         "open_over_1s": sum(1 for v in all_open_sys if v > 1e9),
         "open_over_9s": sum(1 for v in all_open_sys if v > 9e9),
@@ -341,6 +348,8 @@ def main():
     print(f"open  +lockwait p50={ot['p50_ms']}ms p99={ot['p99_ms']}ms max={ot['max_ms']}ms")
     if a.lock_timeout_ms > 0:
         print(f"락 대기 제한 {a.lock_timeout_ms}ms/{a.on_timeout}: 시간 초과 {cn['lock_timeouts']}회, 실패 처리한 요청 {cn['failed_requests']}건, 락 없이 연 open {cn['unlocked_opens']}건")
+    if a.lock != "none":
+        print(f"락 대기: 스레드 시간의 {lock_wait['frac_total']*100:.1f}%(느린 파일 락 {lock_wait['frac_slowpath_file']*100:.1f}%), 평균 {lock_wait['avg_threads_waiting']}개 스레드가 동시에 대기")
     if a.slow_open_ms > 0:
         oo = result["open_otherpath_incl_lock_wait"]
         print(f"느린 open {slow_opens}번({a.slow_open_ms}ms). 다른 경로 open(락 대기 포함) p50={oo['p50_ms']}ms p99={oo['p99_ms']}ms max={oo['max_ms']}ms")
