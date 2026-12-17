@@ -32,3 +32,7 @@ MOUNT_POINT="${MOUNT_POINT:-/mnt/nfs}"               # 클라이언트 마운트
 NFS_VERS="${NFS_VERS:-4.2}"                          # 마운트 시 요청할 NFSv4 마이너 버전
 # 마운트 옵션: 커널의 재시도/대기 동작에 영향을 주므로 명시한다.
 MOUNT_OPTS="${MOUNT_OPTS:-vers=${NFS_VERS},proto=tcp,hard,timeo=600,retrans=2}"
+
+# delegation(열기 상태 위임)을 켜 두면 클라이언트가 open/close를 서버에 알리지 않고 로컬에서 처리해
+# OPEN/CLOSE 경합 자체가 생기지 않는다. 실험에서는 기본으로 끈다(off). on 이면 서버 기본값을 따른다.
+NFS_DELEGATIONS="${NFS_DELEGATIONS:-off}"

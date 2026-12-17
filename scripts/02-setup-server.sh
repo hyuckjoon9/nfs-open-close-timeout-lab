@@ -10,7 +10,7 @@ client_ip="$(vm_ip "$CLIENT_NAME")"
 
 echo "[server] $SERVER_NAME: nfs-kernel-server 설치, export=$NFS_EXPORT_DIR -> $client_ip"
 multipass exec "$SERVER_NAME" -- sudo env \
-    EXPORT_DIR="$NFS_EXPORT_DIR" CLIENT_IP="$client_ip" DEBIAN_FRONTEND=noninteractive \
+    EXPORT_DIR="$NFS_EXPORT_DIR" CLIENT_IP="$client_ip" DELEGATIONS="$NFS_DELEGATIONS" DEBIAN_FRONTEND=noninteractive \
     bash -s <<'REMOTE'
 set -euo pipefail
 dpkg -s nfs-kernel-server >/dev/null 2>&1 || { apt-get update -qq; apt-get install -y -qq nfs-kernel-server; }
@@ -22,6 +22,17 @@ chmod 1777 "$EXPORT_DIR"          # 실습용: 누구나 쓸 수 있게
 touch /etc/exports
 sed -i "\#^${EXPORT_DIR}[[:space:]]#d" /etc/exports
 echo "${EXPORT_DIR} ${CLIENT_IP}(rw,sync,no_subtree_check,no_root_squash)" >> /etc/exports
+
+# delegation 제어: fs.leases-enable=0 이면 nfsd가 delegation을 주지 않는다. 재부팅 후에도 유지한다.
+SYSCTL_CONF=/etc/sysctl.d/90-nfs-lab.conf
+if [ "$DELEGATIONS" = "off" ]; then
+  echo "fs.leases-enable = 0" > "$SYSCTL_CONF"
+else
+  rm -f "$SYSCTL_CONF"
+  sysctl -w fs.leases-enable=1 >/dev/null
+fi
+[ ! -f "$SYSCTL_CONF" ] || sysctl -q -p "$SYSCTL_CONF"
+echo "--- delegation: ${DELEGATIONS} (fs.leases-enable=$(cat /proc/sys/fs/leases-enable))"
 
 systemctl enable --now nfs-server >/dev/null   # stderr는 남겨서 실패 원인이 보이게 한다
 exportfs -ra
