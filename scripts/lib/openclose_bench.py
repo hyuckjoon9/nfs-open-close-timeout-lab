@@ -4,6 +4,9 @@
 한 프로세스의 여러 스레드 = 같은 pod 안의 여러 요청.
 --lock striped 는 경로 해시로 고른 1,024개 락으로 같은 경로의 open()/close() 호출을
 각각 직렬화한다(읽기와 보유 구간은 락 밖).
+--mode reuse 는 같은 파일의 핸들을 참조 수로 공유하고, 참조가 0이 된 뒤 --reuse-idle-ms 동안 쓰이지 않으면
+닫는다(앱 입장의 open/close 횟수는 그대로이고 실제 시스템 콜이 줄어든다). 이 모드는 --lock 을 쓰지 않으며,
+핸들 표의 상태 변경(실제 open/close 포함)은 경로별 뮤텍스로 직렬화된다.
 --procs N 은 전체 --threads 를 N개 프로세스에 나눠 배정한다. 락은 프로세스마다 독립이다
 (같은 노드의 pod 여러 개를 흉내 낸다). 모든 프로세스는 같은 파일 집합을 쓴다.
 """
@@ -50,6 +53,14 @@ def summarize(vals):
     }
 
 
+class Entry:
+    """--mode reuse 의 경로별 핸들 항목."""
+    __slots__ = ("mu", "fd", "refs", "last", "opens", "closes")
+
+    def __init__(self):
+        self.mu, self.fd, self.refs, self.last, self.opens, self.closes = threading.Lock(), None, 0, 0, 0, 0
+
+
 def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
     """프로세스 하나가 nthreads 개의 스레드를 돌리고 이벤트를 모아 돌려준다. 락은 이 프로세스 안에서만 공유된다."""
     locks = [threading.Lock() for _ in range(a.stripes)] if a.lock == "striped" else None
@@ -57,6 +68,61 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
     lock_of = [locks[hash(p) % a.stripes] for p in paths] if locks else [None] * len(paths)
     events = [[] for _ in range(nthreads)]  # (tid, path_idx, kind, t_call_ns, syscall_ns, wait_ns)
     errors = [0] * nthreads
+    table = [Entry() for _ in paths] if a.mode == "reuse" else None
+    idle_ns = int(a.reuse_idle_ms * 1e6)
+    done = threading.Event()
+
+    def worker_reuse(k):
+        tid = tid_base + k
+        rng = random.Random(a.seed * 1000 + tid) if a.seed is not None else random.Random()
+        ev = events[k]
+        while time.perf_counter_ns() < start_ns:
+            time.sleep(0.0005)
+        while time.perf_counter_ns() < stop_ns:
+            i = rng.randrange(len(paths))
+            e = table[i]
+            try:
+                # --- 획득(필요하면 실제 open) ---
+                t0 = time.perf_counter_ns()
+                e.mu.acquire()
+                t1 = time.perf_counter_ns()
+                try:
+                    if e.fd is None:
+                        e.fd = os.open(paths[i], os.O_RDWR)
+                        e.opens += 1
+                    e.refs += 1
+                    fd = e.fd
+                finally:
+                    t2 = time.perf_counter_ns()
+                    e.mu.release()
+                ev.append((tid, i, "open", t1, t2 - t1, t1 - t0))
+                os.pread(fd, 512, 0)
+                if a.hold_ms: time.sleep(rng.uniform(0, a.hold_ms) / 1000)
+                # --- 반환(실제 close 는 놀고 있을 때 reaper 가 한다) ---
+                t0 = time.perf_counter_ns()
+                e.mu.acquire()
+                t1 = time.perf_counter_ns()
+                e.refs -= 1
+                if e.refs == 0:
+                    e.last = t1
+                t2 = time.perf_counter_ns()
+                e.mu.release()
+                ev.append((tid, i, "close", t1, t2 - t1, t1 - t0))
+            except OSError:
+                errors[k] += 1
+            if a.think_ms: time.sleep(rng.uniform(0, a.think_ms) / 1000)
+
+    def reaper():
+        while not done.is_set():
+            now = time.perf_counter_ns()
+            for e in table:
+                if e.fd is not None and e.refs == 0 and now - e.last >= idle_ns and e.mu.acquire(blocking=False):
+                    try:
+                        if e.fd is not None and e.refs == 0 and time.perf_counter_ns() - e.last >= idle_ns:
+                            os.close(e.fd); e.fd = None; e.closes += 1
+                    finally:
+                        e.mu.release()
+            time.sleep(0.0005)
 
     def worker(k):
         tid = tid_base + k
@@ -94,10 +160,24 @@ def worker_proc(a, paths, tid_base, nthreads, start_ns, stop_ns):
                 errors[k] += 1
             if a.think_ms: time.sleep(rng.uniform(0, a.think_ms) / 1000)
 
-    ts = [threading.Thread(target=worker, args=(k,)) for k in range(nthreads)]
+    if a.mode == "reuse":
+        ts = [threading.Thread(target=worker_reuse, args=(k,)) for k in range(nthreads)]
+        rt = threading.Thread(target=reaper, daemon=True)
+        rt.start()
+    else:
+        ts = [threading.Thread(target=worker, args=(k,)) for k in range(nthreads)]
     for t in ts: t.start()
     for t in ts: t.join()
-    return {"events": [e for evs in events for e in evs], "errors": sum(errors)}
+    n_events = [e for evs in events for e in evs]
+    if table is not None:
+        done.set(); rt.join()
+        for e in table:  # 남은 핸들 정리
+            if e.fd is not None:
+                os.close(e.fd); e.fd = None; e.closes += 1
+        real = {"open": sum(e.opens for e in table), "close": sum(e.closes for e in table)}
+    else:
+        real = {"open": sum(1 for e in n_events if e[2] == "open"), "close": sum(1 for e in n_events if e[2] == "close")}
+    return {"events": n_events, "errors": sum(errors), "real": real}
 
 
 def main():
@@ -111,6 +191,9 @@ def main():
     ap.add_argument("--think-ms", type=float, default=1.0, help="close 뒤 최대 대기(무작위 0~N ms)")
     ap.add_argument("--lock", choices=["none", "striped"], default="none")
     ap.add_argument("--stripes", type=int, default=1024)
+    ap.add_argument("--mode", choices=["plain", "reuse"], default="plain",
+                    help="plain: 매번 open/close, reuse: 핸들을 참조 수로 공유(--lock 무시)")
+    ap.add_argument("--reuse-idle-ms", type=float, default=1000.0, help="reuse 모드에서 이 시간 동안 놀면 실제로 닫는다")
     ap.add_argument("--mount", default="/mnt/nfs", help="mountstats 조회용 마운트 지점")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--label", default=None, help="실험 이름. 결과 JSON 에 기록되어 요약 때 묶는 기준이 된다")
@@ -155,6 +238,7 @@ def main():
     wire = {k: after.get(k, 0) - before.get(k, 0) for k in set(after) | set(before)}
     flat = [e for r in results for e in r["events"]]  # (tid, path, kind, t, sys, wait)
     n_err = sum(r["errors"] for r in results)
+    real = {"open": sum(r["real"]["open"] for r in results), "close": sum(r["real"]["close"] for r in results)}
 
     # --- 위험 쌍: 같은 경로, 다른 스레드의 OPEN/CLOSE 시작 시각이 ±5ms 이내 ---
     closes_by_path = {}
@@ -184,6 +268,7 @@ def main():
         "threads_per_proc": split,
         "wall_s": round(wall, 2),
         "ops": {"open": len(opens), "close": len(closes), "errors": n_err},
+        "real_syscalls": real,
         "wire_rpc_delta": wire,
         "open_syscall": summarize(all_open_sys),
         "open_total_incl_lock_wait": summarize([s + w for s, w in opens]),
@@ -199,14 +284,14 @@ def main():
             json.dump(result, f, ensure_ascii=False, indent=2)
 
     o, ot, c, r = result["open_syscall"], result["open_total_incl_lock_wait"], result["close_syscall"], result["risky_open_syscall"]
-    print(f"label={a.label} lock={a.lock} procs={a.procs}x{split} files={a.files} duration={a.duration}s kernel={platform.release()}")
-    print(f"ops: open={len(opens)} close={len(closes)} errors={n_err}  wire RPC delta: {wire}")
+    print(f"label={a.label} mode={a.mode} lock={a.lock} procs={a.procs}x{split} files={a.files} duration={a.duration}s kernel={platform.release()}")
+    print(f"ops: open={len(opens)} close={len(closes)} errors={n_err}  실제 syscall: {real}  wire RPC delta: {wire}")
     print(f"open  syscall   p50={o['p50_ms']}ms p99={o['p99_ms']}ms max={o['max_ms']}ms  (>1s: {result['open_over_1s']}, >9s: {result['open_over_9s']})")
     print(f"open  +lockwait p50={ot['p50_ms']}ms p99={ot['p99_ms']}ms max={ot['max_ms']}ms")
     print(f"close syscall   p50={c['p50_ms']}ms p99={c['p99_ms']}ms max={c['max_ms']}ms")
     print(f"risky pairs(±5ms): {risky_pairs}  risky-open count={r['count']} max={r['max_ms']}ms")
     wire_opens = wire.get("OPEN", 0) + wire.get("OPEN_NOATTR", 0)
-    if len(opens) and wire_opens < 0.5 * len(opens):
+    if a.mode == "plain" and len(opens) and wire_opens < 0.5 * len(opens):
         print(f"!! 경고: open {len(opens)}번 중 서버로 나간 OPEN은 {wire_opens}번뿐입니다. "
               "대부분 클라이언트에서 로컬 처리되어 경합이 거의 없습니다(delegation 가능성: NFS_DELEGATIONS=off 확인).")
 

@@ -36,6 +36,8 @@ METRICS = [  # (표시 이름, JSON 경로, 형식)
 ]
 # 실험별 추가 지표(해당 값이 있는 라벨에서만 표시)
 EXTRA = [
+    ("실제 open syscall", "measure.real_syscalls.open", "{:.0f}"),
+    ("실제 close syscall", "measure.real_syscalls.close", "{:.0f}"),
     ("비느린 open 락대기 포함 p99 (ms)", "measure.open_nonslow_incl_lock_wait.p99_ms", "{:.3f}"),
     ("비느린 open 락대기 포함 최대 (ms)", "measure.open_nonslow_incl_lock_wait.max_ms", "{:.3f}"),
     ("락 타임아웃 횟수", "measure.lock_timeouts", "{:.0f}"),
