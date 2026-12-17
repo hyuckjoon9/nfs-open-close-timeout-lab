@@ -1,109 +1,160 @@
 #!/usr/bin/env python3
-"""tshark 로 NFSv4 pcap 의 OPEN/CLOSE 를 분석한다.
+"""tshark(pdml)로 NFSv4 pcap 의 OPEN/CLOSE 를 RPC 단위로 분석한다.
 
-- OPEN/CLOSE 호출 수와 응답 상태 코드 집계
+TCP 에서는 한 프레임에 RPC 가 여러 개 묶여 올 수 있어서, 프레임이 아니라 프레임 안의
+rpc/nfs 레이어 쌍마다 한 건으로 센다. 순서는 (프레임 번호, 프레임 안 순번)으로 유지한다.
+
+출력:
+- OPEN/CLOSE 호출 수, 응답 상태 코드 집계(응답 없는 호출은 "응답 없음"으로 따로 집계)
 - stateid(other 해시) 별 seqid 흐름
-- "낡은 CLOSE": 같은 stateid 에 대해 서버가 이미 더 높은 seqid 를 응답한 뒤 그보다 낮은 seqid 로 온 CLOSE,
-  그리고 그 CLOSE 에 서버가 어떻게 응답했는지
+- "낡은 CLOSE 후보": 같은 stateid 에 대해 서버가 이미 더 높은 seqid 로 응답한 것을 본 뒤에
+  그보다 낮은 seqid 로 보낸 CLOSE, 그리고 그 CLOSE 에 대한 서버 응답
+--stateid 0x... 를 주면 해당 stateid 와 관련된 RPC 의 호출/응답 흐름을 표로 출력한다.
 """
-import collections, subprocess, sys
+import argparse, collections, subprocess, sys
+import xml.etree.ElementTree as ET
 
 OP_CLOSE, OP_OPEN = 4, 18
 STATUS = {0: "NFS4_OK", 10023: "NFS4ERR_STALE_STATEID", 10024: "NFS4ERR_OLD_STATEID",
-          10025: "NFS4ERR_BAD_STATEID", 10026: "NFS4ERR_BAD_SEQID", 10022: "NFS4ERR_EXPIRED"}
-FIELDS = ["frame.number", "frame.time_relative", "rpc.xid", "rpc.msgtyp",
-          "nfs.opcode", "nfs.stateid.seqid", "nfs.stateid.other_hash", "nfs.nfsstat4"]
+          10025: "NFS4ERR_BAD_STATEID", 10022: "NFS4ERR_EXPIRED", 10026: "NFS4ERR_BAD_SEQID"}
+OPNAME = {53: "SEQUENCE", 22: "PUTFH", 18: "OPEN", 3: "ACCESS", 9: "GETATTR", 4: "CLOSE", 10: "COMMIT",
+          25: "READ", 38: "WRITE", 3 + 100: ""}
 
 
-def run_tshark(pcap):
-    cmd = ["tshark", "-r", pcap, "-Y", "nfs", "-T", "fields", "-E", "separator=/t",
-           "-E", "occurrence=a", "-E", "aggregator=,"]
-    for f in FIELDS:
-        cmd += ["-e", f]
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode != 0:
-        sys.exit(f"tshark 실패: {p.stderr.strip()[:300]}")
-    return p.stdout.splitlines()
+def to_int(s):
+    try:
+        return int(s, 0)
+    except (TypeError, ValueError):
+        return None
 
 
-def ints(s):
-    out = []
-    for x in s.split(","):
-        x = x.strip()
-        if x:
-            try: out.append(int(x, 0))
-            except ValueError: pass
-    return out
-
-
-def main(pcap):
-    calls, replies = {}, {}
-    for line in run_tshark(pcap):
-        c = line.split("\t")
-        if len(c) < len(FIELDS):
-            c += [""] * (len(FIELDS) - len(c))
-        num, t, xid, mtype, ops, seqs, other, stat = c[:8]
-        if not xid or mtype not in ("0", "1"):
+def parse_rpcs(pcap):
+    """pdml 을 스트리밍으로 읽어 RPC 단위 레코드 리스트를 만든다."""
+    p = subprocess.Popen(["tshark", "-r", pcap, "-Y", "nfs", "-T", "pdml"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    recs, frames, rpc_frames = [], 0, 0
+    for _, el in ET.iterparse(p.stdout, events=("end",)):
+        if el.tag != "packet":
             continue
-        rec = {"n": int(num), "t": float(t or 0), "ops": ints(ops), "seq": ints(seqs),
-               "other": other.split(",")[0].strip() if other else "", "stat": ints(stat)}
-        (calls if mtype == "0" else replies)[xid] = rec
+        frames += 1
+        num, t = None, 0.0
+        for f in el.iter("field"):
+            n = f.get("name")
+            if n == "frame.number":
+                num = int(f.get("show"))
+            elif n == "frame.time_relative":
+                t = float(f.get("show"))
+        protos = el.findall("proto")
+        idx = 0
+        for i, pr in enumerate(protos):
+            if pr.get("name") != "rpc":
+                continue
+            nfs = protos[i + 1] if i + 1 < len(protos) and protos[i + 1].get("name") == "nfs" else None
+            xid = mtype = None
+            for f in pr.iter("field"):
+                if f.get("name") == "rpc.xid" and xid is None:
+                    xid = f.get("show")
+                elif f.get("name") == "rpc.msgtyp" and mtype is None:
+                    mtype = f.get("show")
+            if xid is None or mtype not in ("0", "1") or nfs is None:
+                continue
+            ops, seqs, others, stats = [], [], [], []
+            for f in nfs.iter("field"):
+                n = f.get("name")
+                if n == "nfs.opcode":
+                    ops.append(to_int(f.get("show")))
+                elif n == "nfs.stateid.seqid":
+                    seqs.append(to_int(f.get("show")))
+                elif n == "nfs.stateid.other_hash":
+                    others.append(f.get("show"))
+                elif n == "nfs.nfsstat4":
+                    stats.append(to_int(f.get("show")))
+            recs.append({"frame": num, "idx": idx, "t": t, "xid": xid, "call": mtype == "0",
+                         "ops": ops, "seq": seqs[0] if seqs else None,
+                         "other": others[0] if others else None, "stat": stats})
+            idx += 1
+        if idx > 1:
+            rpc_frames += 1
+        el.clear()
+    err = p.stderr.read().decode(errors="replace")
+    if p.wait() != 0:
+        sys.exit(f"tshark 실패: {err.strip()[:300]}")
+    return recs, frames, rpc_frames
 
-    kind = lambda r: "OPEN" if OP_OPEN in r["ops"] else ("CLOSE" if OP_CLOSE in r["ops"] else None)
+
+def kind(r):
+    return "OPEN" if OP_OPEN in r["ops"] else ("CLOSE" if OP_CLOSE in r["ops"] else None)
+
+
+def status_name(r):
+    if r is None:
+        return "응답 없음"
+    st = r["stat"][0] if r["stat"] else None
+    return STATUS.get(st, f"status={st}")
+
+
+def flow_table(recs, target):
+    xids = {r["xid"] for r in recs if r["other"] == target}
+    if not xids:
+        print(f"stateid {target} 를 찾지 못했습니다")
+        return
+    print(f"\n== stateid {target} 의 호출/응답 흐름 (RPC 단위)")
+    print("frame|idx|time(s)|방향|xid|ops|stateid_seqid|status")
+    for r in sorted((r for r in recs if r["xid"] in xids), key=lambda r: (r["frame"], r["idx"])):
+        ops = ",".join(OPNAME.get(o, str(o)) for o in r["ops"])
+        st = "" if r["call"] else ",".join(str(s) for s in r["stat"])
+        print(f"{r['frame']}|{r['idx']}|{r['t']:.6f}|{'C->S 호출' if r['call'] else 'S->C 응답'}|{r['xid']}|{ops}|{r['seq'] if r['seq'] is not None else ''}|{st}")
+
+
+def main(pcap, stateid):
+    recs, frames, rpc_frames = parse_rpcs(pcap)
+    calls = {r["xid"]: r for r in recs if r["call"]}
+    replies = {r["xid"]: r for r in recs if not r["call"]}
+    print(f"NFS 프레임 {frames}개, RPC 메시지 {len(recs)}개 (RPC 가 2개 이상 묶인 프레임 {rpc_frames}개)")
+
     n_open = sum(1 for r in calls.values() if kind(r) == "OPEN")
     n_close = sum(1 for r in calls.values() if kind(r) == "CLOSE")
-    print(f"RPC 호출: OPEN 포함 {n_open}, CLOSE 포함 {n_close} (전체 NFS 호출 {len(calls)})")
+    print(f"RPC 호출: OPEN 포함 {n_open}, CLOSE 포함 {n_close} (전체 NFS 호출 {len(calls)}, 응답 {len(replies)})")
 
-    stat_count = {"OPEN": collections.Counter(), "CLOSE": collections.Counter()}
-    for xid, r in calls.items():
-        k = kind(r)
-        rp = replies.get(xid)
-        if k and rp:
-            # 복합(compound) 응답의 첫 상태값은 전체 상태다.
-            st = rp["stat"][0] if rp["stat"] else None
-            stat_count[k][STATUS.get(st, f"status={st}")] += 1
     for k in ("OPEN", "CLOSE"):
-        print(f"{k} 응답 상태: {dict(stat_count[k]) or '없음'}")
+        cnt = collections.Counter(status_name(replies.get(x)) for x, r in calls.items() if kind(r) == k)
+        total = sum(cnt.values())
+        print(f"{k} 응답 상태 (합계 {total}): {dict(cnt)}")
 
-    # stateid 별 seqid 흐름과 낡은 CLOSE 탐지 (프레임 순서)
     events = []
     for xid, r in calls.items():
-        k = kind(r)
-        if k == "CLOSE" and r["seq"] and r["other"]:
-            events.append((r["n"], "close_call", r["other"], r["seq"][0], xid))
+        if kind(r) == "CLOSE" and r["seq"] is not None and r["other"]:
+            events.append(((r["frame"], r["idx"]), "close_call", r["other"], r["seq"], xid))
     for xid, r in replies.items():
         c = calls.get(xid)
-        if c and kind(c) == "OPEN" and r["seq"] and r["other"]:
-            events.append((r["n"], "open_reply", r["other"], r["seq"][0], xid))
+        if c and kind(c) == "OPEN" and r["seq"] is not None and r["other"]:
+            events.append(((r["frame"], r["idx"]), "open_reply", r["other"], r["seq"], xid))
     events.sort()
 
-    max_open_seq = {}
-    stale = []
-    seq_seen = collections.defaultdict(set)
-    for n, ev, other, seq, xid in events:
+    max_open, stale, seq_seen = {}, [], collections.defaultdict(set)
+    for key, ev, other, seq, xid in events:
         seq_seen[other].add(seq)
         if ev == "open_reply":
-            max_open_seq[other] = max(max_open_seq.get(other, 0), seq)
-        elif seq < max_open_seq.get(other, 0):
-            stale.append((n, other, seq, max_open_seq[other], xid))
+            max_open[other] = max(max_open.get(other, 0), seq)
+        elif seq < max_open.get(other, 0):
+            stale.append((key[0], other, seq, max_open[other], xid))
 
     print(f"관찰된 stateid(other 해시) 수: {len(seq_seen)}")
-    for other, seqs in list(seq_seen.items())[:5]:
-        print(f"  stateid {other}: seqid {min(seqs)}..{max(seqs)} ({len(seqs)}종)")
-    print(f"낡은 CLOSE 후보(서버가 더 높은 seqid 를 응답한 뒤 낮은 seqid 로 온 CLOSE): {len(stale)}건")
-    res = collections.Counter()
-    for n, other, seq, mx, xid in stale:
-        rp = replies.get(xid)
-        st = (rp["stat"][0] if rp and rp["stat"] else None)
-        res[STATUS.get(st, f"status={st}" if rp else "응답 없음")] += 1
+    print(f"낡은 CLOSE 후보(서버가 더 높은 seqid 를 응답한 것을 본 뒤 낮은 seqid 로 보낸 CLOSE): {len(stale)}건")
     if stale:
+        res = collections.Counter(status_name(replies.get(x)) for *_, x in stale)
         print(f"  그 CLOSE 에 대한 서버 응답: {dict(res)}")
-        for n, other, seq, mx, xid in stale[:3]:
-            print(f"  예) frame {n}: stateid {other} CLOSE seqid={seq} (이미 응답된 최대 seqid={mx})")
-    print("주의: 후보는 프레임 도착 순서로 판정한 것이며, 클라이언트가 실제로 낡은 값을 보냈는지는 Wireshark 로 프레임을 직접 확인해야 한다.")
+        for fr, other, seq, mx, _ in stale[:3]:
+            print(f"  예) frame {fr}: stateid {other} CLOSE seqid={seq} (이미 응답된 최대 seqid={mx})")
+    print("주의: 후보는 캡처(클라이언트 쪽)에서 본 순서로 판정한 것이다. 클라이언트가 OPEN 응답을 받기 전에 보낸 CLOSE 는"
+          " 후보에 잡히지 않으므로, 낡은 CLOSE 의 전체 수는 'CLOSE 응답 상태'의 OLD_STATEID 건수를 본다.")
+    if stateid:
+        flow_table(recs, stateid)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("사용: analyze_pcap.py <file.pcap>")
-    main(sys.argv[1])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("pcap")
+    ap.add_argument("--stateid", help="흐름을 표로 볼 stateid other 해시, 예: 0x3086cc51")
+    a = ap.parse_args()
+    main(a.pcap, a.stateid)

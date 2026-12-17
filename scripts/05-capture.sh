@@ -8,7 +8,9 @@ source ./config.sh
 
 [ "$(vm_state "$CLIENT_NAME")" = "Running" ] || { echo "$CLIENT_NAME 이 실행 중이 아닙니다." >&2; exit 1; }
 command -v tshark >/dev/null || { echo "tshark 가 없습니다 (Wireshark 설치 필요)" >&2; exit 1; }
+[ "$(vm_state "$SERVER_NAME")" = "Running" ] || { echo "$SERVER_NAME 이 실행 중이 아닙니다." >&2; exit 1; }
 server_ip="$(vm_ip "$SERVER_NAME")"
+[ -n "$server_ip" ] || { echo "$SERVER_NAME 의 IP를 찾지 못했습니다" >&2; exit 1; }
 remote_pcap=/tmp/nfs-capture.pcap
 remote_pid=/tmp/nfs-capture.pid
 
@@ -32,6 +34,13 @@ multipass exec "$CLIENT_NAME" -- sudo bash -c "
   nohup tcpdump -i $iface -s 0 -U -w $remote_pcap 'host $server_ip and tcp port 2049' >/tmp/tcpdump.log 2>&1 &
   echo \$! > $remote_pid"
 sleep 2   # tcpdump 가 준비될 때까지 대기
+
+# tcpdump 가 바로 죽었다면(미설치, 인터페이스/필터 오류 등) 측정을 돌리기 전에 원인을 보여 주고 중단한다.
+if ! multipass exec "$CLIENT_NAME" -- sudo bash -c "kill -0 \$(cat $remote_pid) 2>/dev/null"; then
+  echo "tcpdump 가 시작되지 못했습니다. /tmp/tcpdump.log:" >&2
+  multipass exec "$CLIENT_NAME" -- cat /tmp/tcpdump.log >&2 || true
+  exit 1
+fi
 
 ./04-measure.sh --threads 4 --files 2 --duration 3 "$@"
 

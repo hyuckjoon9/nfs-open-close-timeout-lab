@@ -137,17 +137,19 @@
 ### 방법
 
 - `scripts/05-capture.sh`: 클라이언트 VM에서 `tcpdump -i eth0 'host 192.168.252.2 and tcp port 2049'`로 캡처하는 동안 측정기를 실행한다. 조건은 4스레드, 파일 2개, 3초, 락 없음, delegation 꺼짐.
-- `scripts/lib/analyze_pcap.py`: Mac의 `tshark`(Wireshark 5.0.1)로 OPEN/CLOSE 호출과 응답 상태, stateid별 seqid를 집계한다.
+- `scripts/lib/analyze_pcap.py`: Mac의 `tshark`(Wireshark 5.0.1)로 OPEN/CLOSE 호출과 응답 상태, stateid별 seqid를 집계한다. TCP에서는 한 프레임에 RPC가 여러 개 묶여 올 수 있어서 프레임이 아니라 RPC 단위로 센다. `--stateid 0x...`를 주면 해당 stateid의 호출/응답 흐름을 표로 출력한다.
 - 캡처는 클라이언트 쪽에서 했으므로 프레임 순서는 클라이언트가 본 순서다.
-- 사용한 `tshark` 필드: `nfs.opcode`, `nfs.stateid.seqid`, `nfs.stateid.other_hash`, `nfs.nfsstat4`, `rpc.xid`, `rpc.msgtyp`
+- 사용한 `tshark` 필드: `nfs.opcode`, `nfs.stateid.seqid`, `nfs.stateid.other_hash`, `nfs.nfsstat4`, `rpc.xid`, `rpc.msgtyp` (pdml 출력에서 `rpc`/`nfs` 레이어 쌍마다 한 건으로 읽는다)
 
 ### 결과 (`results/capture-20261217-164916.pcap`, 6.2MB)
 
 | 항목 | 값 |
 |---|---|
-| OPEN 호출 | 6,176 (응답은 전부 `NFS4_OK`) |
-| CLOSE 호출 | 2,305 |
-| CLOSE 응답 | `NFS4_OK` 1,732 / `NFS4ERR_OLD_STATEID` 542 / `NFS4ERR_BAD_STATEID` 12 |
+| NFS 프레임 / RPC 메시지 | 16,959 / 16,982 (RPC가 2개 묶인 프레임 23개) |
+| NFS 호출 / 응답 | 8,491 / 8,491 (응답 없는 호출 없음) |
+| OPEN 호출 | 6,178 (응답은 전부 `NFS4_OK`) |
+| CLOSE 호출 | 2,307 |
+| CLOSE 응답 | `NFS4_OK` 1,738 / `NFS4ERR_OLD_STATEID` 557 / `NFS4ERR_BAD_STATEID` 12 |
 | 관찰된 stateid | 1,738개 (seqid가 5까지 올라간 것도 있음) |
 | 같은 측정의 open 최대 지연 | 0.568ms |
 
@@ -157,10 +159,12 @@
 
 ### 한계와 미확인
 
-- 스크립트가 "낡은 CLOSE 후보"로 잡은 것은 167건(응답을 본 뒤 낮은 seqid로 보낸 CLOSE)이고, `OLD_STATEID` 응답은 542건이다. 차이 375건은 클라이언트가 OPEN 응답을 받기 전에 이미 CLOSE를 보낸 경우로 추정하지만, 프레임으로 확인하지 않았다.
+- 스크립트가 "낡은 CLOSE 후보"로 잡은 것은 168건(응답을 본 뒤 낮은 seqid로 보낸 CLOSE)이고, `OLD_STATEID` 응답은 557건이다. 차이 389건은 클라이언트가 OPEN 응답을 받기 전에 이미 CLOSE를 보낸 경우로 추정한다. 이 유형이 존재하는 것은 stateid `0x3086cc51`의 프레임 304~308(OPEN 호출 69μs 뒤에 seqid=2 CLOSE, 그 사이 서버가 seqid=3으로 응답, CLOSE는 `OLD_STATEID`)에서 확인했지만, 389건 전체가 그렇다는 것은 확인하지 않았다.
 - `NFS4ERR_BAD_STATEID` 12건의 원인은 모른다.
-- 측정기의 서버 RPC 증가분(CLOSE 2,307)과 캡처(2,305)가 2건 다르다. 캡처 시작/종료 시점 차이로 보이나 확인하지 않았다.
+- 측정기의 서버 RPC 증가분(OPEN_NOATTR 6,178 / CLOSE 2,307)과 캡처의 OPEN 6,178 / CLOSE 2,307이 일치한다.
+- 처음 분석 스크립트는 프레임 단위로 읽어서 RPC가 묶인 프레임 23개를 통째로 버렸다. 그 결과 호출이 8,487건, CLOSE가 2,305건으로 적게 나왔고(당시 문서에는 "캡처 시점 차이로 보인다"고 잘못 추정해 적었다), OPEN 응답 21건과 CLOSE 응답 19건이 매칭되지 않았다. RPC 단위로 고친 뒤 위 표의 숫자로 정정했다.
 - 서버가 낡은 CLOSE를 `OK`로 받아 주는 경우는 이 환경에서 관찰하지 못했다. 사례의 핵심 조건 2번에 해당하며 2단계(선택)의 대상이다.
+- 같은 조건으로 다시 캡처한 `results/capture-20261217-170605.pcap`에서도 호출 8,413 / 응답 8,413, OPEN 6,075 / CLOSE 2,332(측정기 증가분과 일치), CLOSE 응답은 `NFS4_OK` 1,776 / `OLD_STATEID` 547 / `BAD_STATEID` 9였다. 수치는 비슷하지만 같지는 않다.
 - 캡처 파일은 `results/`에 있고 `.gitignore` 대상이라 git에 올라가지 않는다.
 
 ## 6. 현재 상태와 다음 단계
