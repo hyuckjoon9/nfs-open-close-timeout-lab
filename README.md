@@ -42,4 +42,5 @@ Linux `nfsd`는 표준대로 `OLD_STATEID`로 거절하므로 이 단계에서 �
 - [x] NFS export / 마운트 스크립트
 - [x] open/close 지연 측정 스크립트
 - [x] stateid/seqid 패킷 캡처 및 분석 스크립트
+- [x] 경로별 락 적용 전후 비교 (지연, 패킷)
 - [ ] (선택) stale CLOSE 서버 재현
