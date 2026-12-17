@@ -1,0 +1,6 @@
+.DS_Store
+*.pcap
+*.pcapng
+results/
+*.log
+.claude/settings.local.json
