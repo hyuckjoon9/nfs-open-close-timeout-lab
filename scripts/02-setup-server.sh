@@ -23,7 +23,7 @@ touch /etc/exports
 sed -i "\#^${EXPORT_DIR}[[:space:]]#d" /etc/exports
 echo "${EXPORT_DIR} ${CLIENT_IP}(rw,sync,no_subtree_check,no_root_squash)" >> /etc/exports
 
-systemctl enable --now nfs-server >/dev/null 2>&1
+systemctl enable --now nfs-server >/dev/null   # stderr는 남겨서 실패 원인이 보이게 한다
 exportfs -ra
 echo "--- exportfs -v"
 exportfs -v
